@@ -1,0 +1,1542 @@
+/**
+ * CONFIGURATION
+ */
+const CONFIG = {
+  sheetName: "Gantt Chart",
+  detailsSheetName: "Task Details",
+  headerRows: 3,
+  headers: [
+    "Row Type",    // A
+    "Project Name",// B
+    "Owner",       // C
+    "Start Date",  // D
+    "End Date",    // E
+    "Duration",    // F
+    "Progress",    // G
+    "Status",      // H
+    "Notes",       // I
+    "Unique ID",   // J
+    "Parent Row"   // K
+  ],
+  detailsHeaders: [
+    "Parent Task ID",      // A
+    "Task Path",           // B
+    "Minor Item / Action", // C
+    "Owner",               // D
+    "Due Date",            // E
+    "% Complete",          // F
+    "Notes"                // G
+  ],
+  timelineBufferWeeks: 12,
+  maxTimelineYears: 5,
+  colors: {
+    projectRow: "#efefef",
+    taskRow: "#ffffff",
+    projectBarLow: "#aecbfa",
+    projectBarMid: "#4285f4",
+    projectBarHigh: "#0d47a1",
+    taskBarLow: "#b7e1cd",
+    taskBarMid: "#34a853",
+    taskBarHigh: "#0b8043",
+    overdue: "#ea4335",
+    weekend: "#f3f3f3",
+    separator: "#ffffff",
+    currentWeek: "#fce8e6",
+    currentWeekHeader: "#ea4335",
+    borderDivider: "#000000"
+  },
+  statusOptions: ["Not Started", "In Progress", "Done", "Blocked"],
+  ownerOptions: ["Connor", "Matt"]
+};
+
+/**
+ * DISABLED FOR PERFORMANCE
+ */
+function onEdit(e) {
+  // intentionally disabled
+}
+
+/**
+ * MENU SETUP
+ */
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("⚡ Gantt Tools")
+    .addItem("👉 Open Controls Sidebar", "showSidebar")
+    .addSeparator()
+    .addItem("⚠️ Reset Sheet (Deletes Data)", "setupSheet")
+    .addToUi();
+}
+
+/**
+ * UI HELPERS
+ */
+function showSidebar() {
+  const html = HtmlService.createHtmlOutputFromFile("Sidebar")
+    .setTitle("Gantt Manager")
+    .setWidth(650);
+  SpreadsheetApp.getUi().showSidebar(html);
+}
+
+function showProjectBuilder() {
+  const html = HtmlService.createHtmlOutputFromFile("ProjectBuilder")
+    .setWidth(760)
+    .setHeight(820);
+  SpreadsheetApp.getUi().showModelessDialog(html, "Advanced Project Builder");
+}
+
+function showEditProjectDialog() {
+  const html = HtmlService.createHtmlOutputFromFile("ProjectEditor")
+    .setWidth(980)
+    .setHeight(820);
+  SpreadsheetApp.getUi().showModelessDialog(html, "Edit Project");
+}
+
+function showHelp() {
+  const html = HtmlService.createHtmlOutputFromFile("Help")
+    .setWidth(600)
+    .setHeight(650);
+  SpreadsheetApp.getUi().showModalDialog(html, "Gantt Tool Guide");
+}
+
+/**
+ * GENERAL HELPERS
+ */
+function formatShortDate_(value) {
+  const d = parseDateAtNoon(value) || coerceSheetDate_(value);
+  if (!d) return "?";
+  return Utilities.formatDate(
+    d,
+    SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(),
+    "M/d/yyyy"
+  );
+}
+
+function getTaskPathLabel_(projectName, taskName, startDate, endDate) {
+  return `${projectName || "Project"} > ${taskName || "Task"} (${formatShortDate_(startDate)} : ${formatShortDate_(endDate)})`;
+}
+
+function buildTaskLookupMap_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const lastRow = ganttSheet.getLastRow();
+  const map = new Map();
+
+  if (lastRow <= CONFIG.headerRows) return map;
+
+  const values = ganttSheet
+    .getRange(CONFIG.headerRows + 1, 1, lastRow - CONFIG.headerRows, 11)
+    .getValues();
+
+  const projectsById = new Map();
+  values.forEach(row => {
+    const type = String(row[0]).trim().toLowerCase();
+    const name = String(row[1]).trim();
+    const id = String(row[9]).trim();
+
+    if (type === "project" && id) {
+      projectsById.set(id, { name });
+    }
+  });
+
+  values.forEach(row => {
+    const type = String(row[0]).trim().toLowerCase();
+    const taskName = String(row[1]).trim();
+    const startDate = row[3];
+    const endDate = row[4];
+    const taskId = String(row[9]).trim();
+    const projectId = String(row[10]).trim();
+
+    if (type === "task" && taskId) {
+      const project = projectsById.get(projectId);
+      map.set(taskId, {
+        projectName: project ? project.name : "Project",
+        taskName,
+        startDate,
+        endDate,
+        taskPath: getTaskPathLabel_(
+          project ? project.name : "Project",
+          taskName,
+          startDate,
+          endDate
+        )
+      });
+    }
+  });
+
+  return map;
+}
+
+function getRealLastRow(sheet, colIndex) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 1) return 1;
+
+  const data = sheet.getRange(1, colIndex, lastRow, 1).getValues();
+  for (let i = data.length - 1; i >= 0; i--) {
+    if (data[i][0] && String(data[i][0]).trim() !== "") {
+      return i + 1;
+    }
+  }
+  return 1;
+}
+
+function makeStableId(prefix) {
+  return `${prefix}_${new Date().getTime()}_${Math.floor(Math.random() * 100000)}`;
+}
+
+function isProjectId(id) {
+  return /^P_\d+_\d+$/.test(String(id || "").trim());
+}
+
+function isTaskId(id) {
+  return /^T_\d+_\d+$/.test(String(id || "").trim());
+}
+
+function parseDateAtNoon(value) {
+  if (!value) return "";
+
+  if (Object.prototype.toString.call(value) === "[object Date]") {
+    if (isNaN(value.getTime())) return "";
+    const d = new Date(value);
+    d.setHours(12, 0, 0, 0);
+    return d;
+  }
+
+  const text = String(value).trim();
+  if (!text) return "";
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    const d = new Date(text + "T12:00:00");
+    return isNaN(d.getTime()) ? "" : d;
+  }
+
+  const d = new Date(text);
+  if (isNaN(d.getTime())) return "";
+  d.setHours(12, 0, 0, 0);
+  return d;
+}
+
+function toInputDateString(value) {
+  const d = coerceSheetDate_(value);
+  if (!d) return "";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function getColumnLetter_(idx) {
+  let letter = "";
+  while (idx > 0) {
+    const temp = (idx - 1) % 26;
+    letter = String.fromCharCode(temp + 65) + letter;
+    idx = (idx - temp - 1) / 26;
+  }
+  return letter;
+}
+
+function coerceSheetDate_(value) {
+  if (!value && value !== 0) return null;
+
+  if (Object.prototype.toString.call(value) === "[object Date]") {
+    return isNaN(value.getTime()) ? null : new Date(value);
+  }
+
+  if (typeof value === "number") {
+    const ms = Math.round((value - 25569) * 86400 * 1000);
+    const d = new Date(ms);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  const d = new Date(value);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function buildTaskRow_(rowNumber, task, projectId) {
+  const taskId = task.id && isTaskId(task.id) ? task.id : makeStableId("T");
+
+  let startDate = parseDateAtNoon(task.startDate);
+  let endDate = parseDateAtNoon(task.endDate);
+
+  if (!startDate) {
+    startDate = new Date();
+    startDate.setHours(12, 0, 0, 0);
+  }
+
+  if (!endDate) {
+    endDate = new Date(startDate);
+    endDate.setDate(endDate.getDate() + 14);
+  }
+
+  if (endDate < startDate) {
+    endDate = new Date(startDate);
+    endDate.setDate(endDate.getDate() + 14);
+  }
+
+  return [
+    "Task",
+    task.name || "New Task",
+    task.owner || "",
+    startDate,
+    endDate,
+    `=(E${rowNumber}-D${rowNumber}+1)/7`,
+    0,
+    task.status || "Not Started",
+    task.notes || "",
+    taskId,
+    projectId
+  ];
+}
+
+function applyRowFormatting_(sheet, startRow, numRows) {
+  if (numRows <= 0) return;
+
+  const timelineStartCol = CONFIG.headers.length + 1;
+  const maxCols = sheet.getMaxColumns();
+
+  sheet.getRange(startRow, 1, numRows, maxCols)
+    .setFontWeight("normal")
+    .setBackground(CONFIG.colors.taskRow);
+
+  sheet.getRange(startRow, 6, numRows, 1).setNumberFormat('0.0 "weeks"');
+  sheet.getRange(startRow, 7, numRows, 1).setNumberFormat("0%");
+  sheet.getRange(startRow, 4, numRows, 2).setNumberFormat("M/d/yyyy");
+
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().build();
+  sheet.getRange(startRow, 4, numRows, 2).setDataValidation(dateRule);
+
+  const statusRule = SpreadsheetApp.newDataValidation().requireValueInList(CONFIG.statusOptions).build();
+  sheet.getRange(startRow, 8, numRows, 1).setDataValidation(statusRule);
+
+  const ownerRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.ownerOptions)
+    .setAllowInvalid(true)
+    .build();
+  sheet.getRange(startRow, 3, numRows, 1).setDataValidation(ownerRule);
+
+  const timelineCols = maxCols - timelineStartCol + 1;
+  if (timelineCols > 0) {
+    sheet.getRange(startRow, timelineStartCol, numRows, timelineCols)
+      .setBorder(null, null, null, null, null, true, CONFIG.colors.separator, SpreadsheetApp.BorderStyle.SOLID);
+  }
+
+  sheet.getRange(startRow, 9, numRows, 1)
+    .setBorder(null, null, null, true, null, null, CONFIG.colors.borderDivider, SpreadsheetApp.BorderStyle.SOLID_THICK);
+}
+
+function applyProjectRowFormatting_(sheet, rowIndex) {
+  sheet.getRange(rowIndex, 1, 1, sheet.getMaxColumns())
+    .setBackground(CONFIG.colors.projectRow)
+    .setFontWeight("bold");
+
+  const statusRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.statusOptions)
+    .setAllowInvalid(true)
+    .build();
+
+  const ownerRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.ownerOptions)
+    .setAllowInvalid(true)
+    .build();
+
+  const dateRule = SpreadsheetApp.newDataValidation()
+    .requireDate()
+    .setAllowInvalid(true)
+    .build();
+
+  sheet.getRange(rowIndex, 3).setDataValidation(ownerRule);
+  sheet.getRange(rowIndex, 8).setDataValidation(statusRule);
+  sheet.getRange(rowIndex, 4, 1, 2)
+    .setDataValidation(dateRule)
+    .setNumberFormat("M/d/yyyy");
+
+  sheet.getRange(rowIndex, 6).setNumberFormat('0.0 "weeks"');
+  sheet.getRange(rowIndex, 7).setNumberFormat("0%");
+}
+
+function getSelectedProjectId_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const activeRange = ganttSheet.getActiveRange();
+
+  if (!activeRange) throw new Error("Select a project or task row first.");
+
+  const activeRow = activeRange.getRow();
+  if (activeRow <= CONFIG.headerRows) {
+    throw new Error("Select a row below the headers.");
+  }
+
+  const row = ganttSheet.getRange(activeRow, 1, 1, 11).getValues()[0];
+  const rowType = String(row[0]).trim().toLowerCase();
+  const rowId = String(row[9]).trim();
+  const parentId = String(row[10]).trim();
+
+  if (rowType === "project") {
+    return rowId || parentId;
+  }
+  return parentId;
+}
+
+function getProjectBlockInfo_(projectId) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const lastRow = ganttSheet.getLastRow();
+  if (lastRow <= CONFIG.headerRows) throw new Error("No project data found.");
+
+  const data = ganttSheet.getRange(CONFIG.headerRows + 1, 1, lastRow - CONFIG.headerRows, 11).getValues();
+
+  let projectRowIndex = -1;
+  const taskRows = [];
+
+  for (let i = 0; i < data.length; i++) {
+    const rowIndex = i + CONFIG.headerRows + 1;
+    const row = data[i];
+    const type = String(row[0]).trim().toLowerCase();
+    const id = String(row[9]).trim();
+    const parent = String(row[10]).trim();
+
+    if (type === "project" && id === projectId) {
+      projectRowIndex = rowIndex;
+    }
+    if (type === "task" && parent === projectId) {
+      taskRows.push(rowIndex);
+    }
+  }
+
+  if (projectRowIndex === -1) throw new Error("Project not found.");
+
+  return {
+    projectRowIndex,
+    taskRows
+  };
+}
+
+function deleteRowsDescending_(sheet, rowIndexes) {
+  const uniqueRows = [...new Set(rowIndexes)].sort((a, b) => b - a);
+  uniqueRows.forEach(rowIndex => sheet.deleteRow(rowIndex));
+}
+
+function deleteDetailRowsForTaskIds_(taskIds) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+  const detailLastRow = getRealLastRow(detailsSheet, 1);
+  if (detailLastRow <= 1 || taskIds.length === 0) return;
+
+  const idSet = new Set(taskIds.map(String));
+  const values = detailsSheet.getRange(2, 1, detailLastRow - 1, 1).getValues();
+  const rowsToDelete = [];
+
+  for (let i = 0; i < values.length; i++) {
+    const rowIndex = i + 2;
+    const parentTaskId = String(values[i][0]).trim();
+    if (idSet.has(parentTaskId)) {
+      rowsToDelete.push(rowIndex);
+    }
+  }
+
+  deleteRowsDescending_(detailsSheet, rowsToDelete);
+}
+
+function appendDetailRowsForTasks_(tasks, projectName) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+
+  const rows = [];
+  tasks.forEach(task => {
+    const taskId = task.id;
+    const taskPath = getTaskPathLabel_(
+      projectName,
+      task.name,
+      task.startDate,
+      task.endDate
+    );
+
+    (task.subtasks || []).forEach(sub => {
+      if (!String(sub.name || "").trim()) return;
+
+      rows.push([
+        taskId, // A Parent Task ID
+        taskPath, // B Task Path
+        sub.name || "", // C Minor Item / Action
+        sub.owner || "", // D Owner
+        parseDateAtNoon(sub.dueDate) || "", // E Due Date
+        Math.max(0, Math.min(1, Number(sub.progress) || 0)), // F % Complete
+        sub.notes || "" // G Notes
+      ]);
+    });
+  });
+
+  if (rows.length === 0) return;
+
+  const startRow = getRealLastRow(detailsSheet, 1) + 1;
+  detailsSheet.getRange(startRow, 1, rows.length, 7).setValues(rows);
+
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(true).build();
+  detailsSheet.getRange(startRow, 5, rows.length, 1).setDataValidation(dateRule);
+
+  const percentRule = SpreadsheetApp.newDataValidation()
+    .requireNumberBetween(0, 1)
+    .setHelpText("0 to 1")
+    .build();
+  detailsSheet.getRange(startRow, 6, rows.length, 1).setDataValidation(percentRule).setNumberFormat("0%");
+}
+
+/**
+ * SHIFT PROJECT DATES
+ */
+function shiftProject(daysToShift) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+
+  if (!ganttSheet || !detailsSheet) {
+    throw new Error("Missing required sheets.");
+  }
+
+  const activeRange = ganttSheet.getActiveRange();
+  const activeRow = activeRange.getRow();
+
+  if (activeRow <= CONFIG.headerRows) {
+    throw new Error("Please select a row inside a project.");
+  }
+
+  let parentRowVal = String(ganttSheet.getRange(activeRow, 11).getValue()).trim();
+  const selectedType = String(ganttSheet.getRange(activeRow, 1).getValue()).trim().toLowerCase();
+
+  if (!parentRowVal) {
+    parentRowVal = String(ganttSheet.getRange(activeRow, 10).getValue()).trim();
+  }
+  if (!parentRowVal) {
+    throw new Error("Could not identify project group.");
+  }
+
+  const lastRow = ganttSheet.getLastRow();
+  const values = ganttSheet.getRange(CONFIG.headerRows + 1, 1, lastRow - CONFIG.headerRows, 11).getValues();
+  const dateUpdates = ganttSheet.getRange(CONFIG.headerRows + 1, 4, lastRow - CONFIG.headerRows, 2).getValues();
+
+  const targetTaskIDs = [];
+  let hasGanttUpdates = false;
+
+  for (let i = 0; i < values.length; i++) {
+    const rowParent = String(values[i][10]).trim();
+    const rowType = String(values[i][0]).trim().toLowerCase();
+    const rowID = String(values[i][9]).trim();
+    const currentRow = i + CONFIG.headerRows + 1;
+    const checkParent = rowParent || rowID;
+
+    if (checkParent === parentRowVal || rowParent === parentRowVal) {
+      if (rowType === "task") {
+        let shouldShift = false;
+        if (selectedType === "project") shouldShift = true;
+        else if (currentRow >= activeRow) shouldShift = true;
+
+        if (shouldShift) {
+          const startDate = coerceSheetDate_(values[i][3]);
+          const endDate = coerceSheetDate_(values[i][4]);
+
+          if (startDate) {
+            startDate.setDate(startDate.getDate() + daysToShift);
+            dateUpdates[i][0] = startDate;
+            hasGanttUpdates = true;
+          }
+          if (endDate) {
+            endDate.setDate(endDate.getDate() + daysToShift);
+            dateUpdates[i][1] = endDate;
+            hasGanttUpdates = true;
+          }
+
+          if (rowID) targetTaskIDs.push(rowID);
+        }
+      }
+    }
+  }
+
+  if (hasGanttUpdates) {
+    ganttSheet.getRange(CONFIG.headerRows + 1, 4, dateUpdates.length, 2).setValues(dateUpdates);
+  }
+
+  if (targetTaskIDs.length > 0) {
+    const detailLastRow = getRealLastRow(detailsSheet, 1);
+    if (detailLastRow > 1) {
+      const detailValues = detailsSheet.getRange(2, 1, detailLastRow - 1, 5).getValues();
+      const dueDateUpdates = detailsSheet.getRange(2, 5, detailLastRow - 1, 1).getValues();
+      let hasDetailUpdates = false;
+
+      for (let i = 0; i < detailValues.length; i++) {
+        const id = String(detailValues[i][0]).trim();
+        if (targetTaskIDs.includes(id)) {
+          const dueDate = coerceSheetDate_(detailValues[i][4]);
+          if (dueDate) {
+            dueDate.setDate(dueDate.getDate() + daysToShift);
+            dueDateUpdates[i][0] = dueDate;
+            hasDetailUpdates = true;
+          }
+        }
+      }
+
+      if (hasDetailUpdates) {
+        detailsSheet.getRange(2, 5, dueDateUpdates.length, 1).setValues(dueDateUpdates);
+      }
+    }
+  }
+
+  forceFullSync();
+}
+
+/**
+ * LOAD SELECTED PROJECT FOR EDIT MODAL
+ */
+function getSelectedProjectForEdit() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+
+  const projectId = getSelectedProjectId_();
+  if (!projectId) throw new Error("Could not determine selected project.");
+
+  const lastRow = ganttSheet.getLastRow();
+  const ganttValues = ganttSheet
+    .getRange(CONFIG.headerRows + 1, 1, lastRow - CONFIG.headerRows, 11)
+    .getValues();
+
+  let project = null;
+  const tasks = [];
+
+  for (let i = 0; i < ganttValues.length; i++) {
+    const rowIndex = i + CONFIG.headerRows + 1;
+    const row = ganttValues[i];
+
+    const type = String(row[0]).trim().toLowerCase();
+    const id = String(row[9]).trim();
+    const parent = String(row[10]).trim();
+
+    if (type === "project" && id === projectId) {
+      project = {
+        rowIndex,
+        id,
+        name: String(row[1]).trim(),
+        owner: String(row[2]).trim(),
+        status: String(row[7]).trim(),
+        notes: String(row[8]).trim()
+      };
+    }
+
+    if (type === "task" && parent === projectId) {
+      tasks.push({
+        rowIndex,
+        id,
+        name: String(row[1]).trim(),
+        owner: String(row[2]).trim(),
+        startDate: toInputDateString(row[3]),
+        endDate: toInputDateString(row[4]),
+        status: String(row[7]).trim(),
+        notes: String(row[8]).trim(),
+        subtasks: []
+      });
+    }
+  }
+
+  if (!project) throw new Error("Selected project was not found.");
+
+  const taskMap = new Map(tasks.map(t => [t.id, t]));
+  const detailLastRow = getRealLastRow(detailsSheet, 1);
+
+  if (detailLastRow > 1) {
+    const detailValues = detailsSheet.getRange(2, 1, detailLastRow - 1, 7).getValues();
+
+    for (let i = 0; i < detailValues.length; i++) {
+      const row = detailValues[i];
+      const parentTaskId = String(row[0]).trim();
+
+      if (taskMap.has(parentTaskId)) {
+        taskMap.get(parentTaskId).subtasks.push({
+          name: String(row[2]).trim(),        // C
+          owner: String(row[3]).trim(),       // D
+          dueDate: toInputDateString(row[4]), // E
+          progress: Number(row[5]) || 0,      // F
+          notes: String(row[6]).trim()        // G
+        });
+      }
+    }
+  }
+
+  return { project, tasks };
+}
+
+/**
+ * SAVE FULL PROJECT EDIT
+ * Rebuilds the task block for the selected project safely.
+ */
+function saveEditedProject(payload) {
+  if (!payload || !payload.project || !Array.isArray(payload.tasks)) {
+    throw new Error("Invalid payload.");
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(30000);
+
+  try {
+    const projectId = String(payload.project.id || "").trim();
+    if (!projectId || !isProjectId(projectId)) {
+      throw new Error("Invalid project ID.");
+    }
+
+    const info = getProjectBlockInfo_(projectId);
+    const projectRowIndex = info.projectRowIndex;
+    const existingTaskRows = info.taskRows;
+
+    const normalizedTasks = payload.tasks
+      .filter(t => String(t.name || "").trim() !== "")
+      .map(t => ({
+        id: isTaskId(t.id) ? t.id : makeStableId("T"),
+        name: String(t.name || "").trim(),
+        owner: String(t.owner || "").trim(),
+        startDate: t.startDate || "",
+        endDate: t.endDate || "",
+        status: String(t.status || "Not Started").trim(),
+        notes: String(t.notes || "").trim(),
+        subtasks: Array.isArray(t.subtasks) ? t.subtasks : []
+      }));
+
+    ganttSheet.getRange(projectRowIndex, 2).setValue(payload.project.name || "");
+    ganttSheet.getRange(projectRowIndex, 3).setValue(payload.project.owner || "");
+    ganttSheet.getRange(projectRowIndex, 8).setValue(payload.project.status || "Not Started");
+    ganttSheet.getRange(projectRowIndex, 9).setValue(payload.project.notes || "");
+    ganttSheet.getRange(projectRowIndex, 10).setValue(projectId);
+    ganttSheet.getRange(projectRowIndex, 11).setValue(projectId);
+
+    const startFormula = `=IF(MINIFS(D:D, $K:$K, $K${projectRowIndex}, $A:$A, "Task")=0, "", MINIFS(D:D, $K:$K, $K${projectRowIndex}, $A:$A, "Task"))`;
+    const endFormula = `=IF(MAXIFS(E:E, $K:$K, $K${projectRowIndex}, $A:$A, "Task")=0, "", MAXIFS(E:E, $K:$K, $K${projectRowIndex}, $A:$A, "Task"))`;
+    const durFormula = `=IFERROR(IF(OR(D${projectRowIndex}="", E${projectRowIndex}=""), 0, (E${projectRowIndex}-D${projectRowIndex}+1)/7), 0)`;
+    ganttSheet.getRange(projectRowIndex, 4, 1, 3).setValues([[startFormula, endFormula, durFormula]]);
+    applyProjectRowFormatting_(ganttSheet, projectRowIndex);
+
+    const existingTaskIds = [];
+    existingTaskRows.forEach(rowIndex => {
+      existingTaskIds.push(String(ganttSheet.getRange(rowIndex, 10).getValue()).trim());
+    });
+
+    deleteDetailRowsForTaskIds_(existingTaskIds);
+    deleteRowsDescending_(ganttSheet, existingTaskRows);
+
+    if (normalizedTasks.length > 0) {
+      ganttSheet.insertRowsAfter(projectRowIndex, normalizedTasks.length);
+
+      const taskRows = normalizedTasks.map((task, idx) => {
+        const rowNumber = projectRowIndex + 1 + idx;
+        return buildTaskRow_(rowNumber, task, projectId);
+      });
+
+      ganttSheet.getRange(projectRowIndex + 1, 1, taskRows.length, 11).setValues(taskRows);
+      applyRowFormatting_(ganttSheet, projectRowIndex + 1, taskRows.length);
+
+      try {
+        ganttSheet.getRange(projectRowIndex + 1, 1, taskRows.length, 1).shiftRowGroupDepth(1);
+      } catch (err) {
+        // non-fatal
+      }
+
+      appendDetailRowsForTasks_(normalizedTasks, payload.project.name || "");
+    }
+
+    SpreadsheetApp.flush();
+    forceFullSync();
+    refreshTimeline();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * FORCE FULL SYNC
+ */
+function forceFullSync() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+
+  if (!ganttSheet || !detailsSheet) {
+    ss.toast("Missing sheets. Cannot sync.", "Error", 5);
+    return;
+  }
+
+  const lastRow = ganttSheet.getLastRow();
+  if (lastRow <= CONFIG.headerRows) return;
+
+  ss.toast("Calculating data...", "🔄 Step 1/2", 60);
+
+  const ganttRange = ganttSheet.getRange(CONFIG.headerRows + 1, 1, lastRow - CONFIG.headerRows, 11);
+  const ganttValues = ganttRange.getValues();
+  const ganttFormulas = ganttRange.getFormulas();
+
+  const detailLastRow = getRealLastRow(detailsSheet, 1);
+  let detailValues = [];
+  if (detailLastRow > 1) {
+    detailValues = detailsSheet.getRange(2, 1, detailLastRow - 1, 7).getValues();
+  }
+
+  const detailMap = new Map();
+  detailValues.forEach(row => {
+    const id = String(row[0]).trim();
+    if (!id) return;
+    const desc = String(row[2]);
+    const val = Number(row[5]) || 0;
+    if (!detailMap.has(id)) detailMap.set(id, []);
+    detailMap.get(id).push({ val, desc });
+  });
+
+  const updatesCol1 = [];
+  const updatesCol4_6 = [];
+  const updatesCol7_8 = [];
+  const updatesCol10_11 = [];
+
+  const taskProgressMap = new Map();
+  const projectTotalsMap = new Map();
+
+  let currentVisualProjectID = "";
+
+  for (let i = 0; i < ganttValues.length; i++) {
+    const r = i + CONFIG.headerRows + 1;
+    let rawType = String(ganttValues[i][0]).trim();
+    let type = rawType.toLowerCase();
+    const name = String(ganttValues[i][1]).trim();
+    let id = String(ganttValues[i][9]).trim();
+    let parentRow = String(ganttValues[i][10]).trim();
+
+    if (type !== "task" && type !== "project" && name !== "") {
+      if (isTaskId(id)) {
+        type = "task";
+        rawType = "Task";
+      } else {
+        type = "project";
+        rawType = "Project";
+      }
+    }
+
+    updatesCol1.push([rawType]);
+
+    if (type === "project") {
+      if (!isProjectId(id)) id = makeStableId("P");
+      currentVisualProjectID = id;
+      if (parentRow !== id) parentRow = id;
+    } else if (type === "task") {
+      if (!parentRow) parentRow = currentVisualProjectID || ("Orphan_" + r);
+      if (!isTaskId(id)) id = makeStableId("T");
+    }
+
+    updatesCol10_11.push([id, parentRow]);
+
+    if (type === "task") {
+      let calcProgress = 0;
+      const searchId = id;
+
+      if (detailMap.has(searchId)) {
+        let items = detailMap.get(searchId);
+        if (items.length > 1) {
+          const filtered = items.filter(item => !(item.desc === "General Task Completion" && item.val === 0));
+          if (filtered.length > 0) items = filtered;
+        }
+        let sum = 0;
+        items.forEach(item => sum += item.val);
+        calcProgress = items.length > 0 ? (sum / items.length) : 0;
+      } else {
+        const existingProgress = ganttValues[i][6];
+        calcProgress = typeof existingProgress === "number" ? existingProgress : 0;
+      }
+
+      taskProgressMap.set(i, calcProgress);
+
+      const dStart = coerceSheetDate_(ganttValues[i][3]);
+      const dEnd = coerceSheetDate_(ganttValues[i][4]);
+      let childDuration = 0;
+
+      if (dStart && dEnd) {
+        childDuration = (dEnd.getTime() - dStart.getTime() + (24 * 60 * 60 * 1000)) / (7 * 24 * 60 * 60 * 1000);
+      } else {
+        childDuration = Number(ganttValues[i][5]) || 0;
+      }
+
+      childDuration = Math.max(0, childDuration);
+
+      if (!projectTotalsMap.has(parentRow)) {
+        projectTotalsMap.set(parentRow, { duration: 0, weightedProgress: 0 });
+      }
+
+      const totals = projectTotalsMap.get(parentRow);
+      totals.duration += childDuration;
+      totals.weightedProgress += calcProgress * childDuration;
+    }
+  }
+
+  for (let i = 0; i < ganttValues.length; i++) {
+    const type = String(updatesCol1[i][0]).toLowerCase();
+    const parentGroup = String(updatesCol10_11[i][1]).trim();
+    let progress = ganttValues[i][6];
+    let status = ganttValues[i][7];
+    const r = i + CONFIG.headerRows + 1;
+
+    if (type === "task") {
+      progress = taskProgressMap.get(i) || 0;
+      if (progress >= 0.99) status = "Done";
+      else if (progress > 0) status = "In Progress";
+      else status = "Not Started";
+
+      const d = ganttFormulas[i][3] ? ganttFormulas[i][3] : ganttValues[i][3];
+      const e = ganttFormulas[i][4] ? ganttFormulas[i][4] : ganttValues[i][4];
+      const f = ganttFormulas[i][5] ? ganttFormulas[i][5] : ganttValues[i][5];
+      updatesCol4_6.push([d, e, f]);
+    } else if (type === "project") {
+      const totals = projectTotalsMap.get(parentGroup) || { duration: 0, weightedProgress: 0 };
+      progress = totals.duration > 0 ? (totals.weightedProgress / totals.duration) : 0;
+
+      if (progress >= 0.99) status = "Done";
+      else if (progress > 0) status = "In Progress";
+      else status = "Not Started";
+
+      const fStart = `=IF(MINIFS(D:D, $K:$K, $K${r}, $A:$A, "Task")=0, "", MINIFS(D:D, $K:$K, $K${r}, $A:$A, "Task"))`;
+      const fEnd = `=IF(MAXIFS(E:E, $K:$K, $K${r}, $A:$A, "Task")=0, "", MAXIFS(E:E, $K:$K, $K${r}, $A:$A, "Task"))`;
+      const fDur = `=IFERROR(IF(OR(D${r}="", E${r}=""), 0, (E${r}-D${r}+1)/7), 0)`;
+      updatesCol4_6.push([fStart, fEnd, fDur]);
+    } else {
+      updatesCol4_6.push(["", "", ""]);
+    }
+
+    updatesCol7_8.push([progress, status]);
+  }
+
+  ss.toast("Writing data...", "🔄 Step 2/2", 60);
+
+  ganttSheet.getRange(CONFIG.headerRows + 1, 1, updatesCol1.length, 1).setValues(updatesCol1);
+  ganttSheet.getRange(CONFIG.headerRows + 1, 4, updatesCol4_6.length, 3).setValues(updatesCol4_6);
+  ganttSheet.getRange(CONFIG.headerRows + 1, 7, updatesCol7_8.length, 2).setValues(updatesCol7_8);
+  ganttSheet.getRange(CONFIG.headerRows + 1, 10, updatesCol10_11.length, 2).setValues(updatesCol10_11);
+
+  SpreadsheetApp.flush();
+  ss.toast("Data synchronized.", "✅ Complete", 3);
+}
+
+/**
+ * REFRESH TIMELINE
+ */
+function refreshTimeline() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(CONFIG.sheetName);
+  const dataRange = sheet.getDataRange();
+  const values = dataRange.getValues();
+
+  let minDate = new Date("3000-01-01");
+  let maxDate = new Date("1990-01-01");
+
+  for (let i = CONFIG.headerRows; i < values.length; i++) {
+    const start = coerceSheetDate_(values[i][3]);
+    const end = coerceSheetDate_(values[i][4]);
+
+    if (start && start.getFullYear() > 1900 && start < minDate) minDate = start;
+    if (end && end.getFullYear() > 1900 && end > maxDate) maxDate = end;
+  }
+
+  if (minDate.getFullYear() === 3000) minDate = new Date();
+
+  minDate.setHours(0, 0, 0, 0);
+  const day = minDate.getDay();
+  const diff = minDate.getDate() - day + (day === 0 ? -6 : 1);
+  minDate.setDate(diff);
+  minDate.setDate(minDate.getDate() - 21);
+
+  const cappedMaxDate = new Date(minDate.getTime() + (CONFIG.maxTimelineYears * 365 * 24 * 60 * 60 * 1000));
+  if (maxDate > cappedMaxDate) maxDate = cappedMaxDate;
+  if (maxDate.getFullYear() === 1990) {
+    maxDate = new Date(new Date().getTime() + 180 * 24 * 60 * 60 * 1000);
+  }
+
+  const startColIndex = CONFIG.headers.length + 1;
+  const calculatedWeeks = Math.ceil((maxDate - minDate) / (7 * 24 * 60 * 60 * 1000)) + CONFIG.timelineBufferWeeks;
+  const totalWeeks = Math.max(1, calculatedWeeks);
+
+  const requiredCols = startColIndex + totalWeeks;
+  const currentCols = sheet.getMaxColumns();
+  if (requiredCols > currentCols) {
+    sheet.insertColumnsAfter(currentCols, requiredCols - currentCols);
+  }
+
+  const colsToClear = sheet.getMaxColumns() - startColIndex + 1;
+  if (colsToClear > 0) {
+    const fullRange = sheet.getRange(1, startColIndex, sheet.getMaxRows(), colsToClear);
+    fullRange.breakApart();
+    fullRange.clear();
+  }
+
+  if (totalWeeks > 0) {
+    sheet.getRange(2, startColIndex, 1, totalWeeks)
+      .setHorizontalAlignment("center")
+      .setVerticalAlignment("middle")
+      .setFontWeight("bold")
+      .setFontColor("#000000")
+      .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW);
+  }
+
+  let currentDate = new Date(minDate);
+  const realDates = [];
+  const textRanges = [];
+
+  let monthStartCol = startColIndex;
+  let currentMonthIndex = currentDate.getMonth();
+  const tz = ss.getSpreadsheetTimeZone();
+
+  for (let i = 0; i < totalWeeks; i++) {
+    realDates.push(new Date(currentDate));
+
+    const mon = new Date(currentDate);
+    const fri = new Date(currentDate);
+    fri.setDate(mon.getDate() + 4);
+
+    const rangeString = mon.getMonth() === fri.getMonth()
+      ? `${mon.getMonth() + 1}/${mon.getDate()} - ${fri.getDate()}`
+      : `${mon.getMonth() + 1}/${mon.getDate()} - ${fri.getMonth() + 1}/${fri.getDate()}`;
+    textRanges.push(rangeString);
+
+    const nextWeek = new Date(currentDate);
+    nextWeek.setDate(currentDate.getDate() + 7);
+
+    const isLastWeek = i === totalWeeks - 1;
+    const monthChanges = nextWeek.getMonth() !== currentMonthIndex;
+
+    if (monthChanges || isLastWeek) {
+      const currentAbsCol = startColIndex + i;
+      const numCols = currentAbsCol - monthStartCol + 1;
+      if (numCols > 0) {
+        const monthRange = sheet.getRange(2, monthStartCol, 1, numCols);
+        monthRange.merge();
+        monthRange.setValue(Utilities.formatDate(currentDate, tz, "MMMM yyyy"));
+        monthRange.setBorder(null, true, null, null, null, null, "black", SpreadsheetApp.BorderStyle.SOLID);
+      }
+      monthStartCol = currentAbsCol + 1;
+      currentMonthIndex = nextWeek.getMonth();
+    }
+
+    currentDate.setDate(currentDate.getDate() + 7);
+  }
+
+  if (realDates.length > 0) {
+    sheet.getRange(1, startColIndex, 1, realDates.length).setValues([realDates]).setNumberFormat("mm/dd/yyyy");
+    sheet.getRange(3, startColIndex, 1, textRanges.length)
+      .setValues([textRanges])
+      .setHorizontalAlignment("center")
+      .setNumberFormat("@")
+      .setFontWeight("bold")
+      .setFontSize(8);
+
+    sheet.setColumnWidths(startColIndex, textRanges.length, 55);
+  }
+
+  sheet.hideRows(1);
+
+  const chartBodyRows = Math.max(0, values.length - CONFIG.headerRows);
+  const chartBodyCols = totalWeeks;
+  const chartValues = new Array(chartBodyRows).fill(null).map(() => new Array(chartBodyCols).fill(""));
+
+  for (let r = CONFIG.headerRows; r < values.length; r++) {
+    const taskName = values[r][1];
+    const start = coerceSheetDate_(values[r][3]);
+
+    if (taskName && start) {
+      start.setHours(0, 0, 0, 0);
+      const diffMs = start - minDate;
+      const weekIndex = Math.floor(diffMs / (7 * 24 * 60 * 60 * 1000));
+      if (weekIndex >= 0 && weekIndex < totalWeeks) {
+        chartValues[r - CONFIG.headerRows][weekIndex] = taskName;
+      }
+    }
+  }
+
+  if (chartBodyRows > 0 && chartBodyCols > 0) {
+    sheet.getRange(CONFIG.headerRows + 1, startColIndex, chartBodyRows, chartBodyCols)
+      .setValues(chartValues)
+      .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW)
+      .setVerticalAlignment("middle")
+      .setFontSize(9);
+  }
+
+  const numCols = sheet.getMaxColumns() - startColIndex + 1;
+  sheet.getRange(4, startColIndex, sheet.getMaxRows() - 3, numCols)
+    .setBorder(null, null, null, null, null, true, CONFIG.colors.separator, SpreadsheetApp.BorderStyle.SOLID);
+
+  sheet.getRange(1, startColIndex, sheet.getMaxRows(), 1)
+    .setBorder(null, true, null, null, null, null, CONFIG.colors.borderDivider, SpreadsheetApp.BorderStyle.SOLID_THICK);
+
+  applyConditionalFormatting(sheet);
+}
+
+/**
+ * CONDITIONAL FORMATTING
+ */
+function applyConditionalFormatting(sheet) {
+  if (!sheet) sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.sheetName);
+  if (!sheet) return;
+
+  sheet.clearConditionalFormatRules();
+
+  const startColIndex = CONFIG.headers.length + 1;
+  const startColLetter = getColumnLetter_(startColIndex);
+  const numCols = sheet.getMaxColumns() - startColIndex + 1;
+  const startRow = CONFIG.headerRows + 1;
+
+  const range = sheet.getRange(startRow, startColIndex, sheet.getMaxRows() - CONFIG.headerRows, numCols);
+  const headerRange = sheet.getRange(CONFIG.headerRows, startColIndex, 1, numCols);
+  const weekStartRef = `${startColLetter}$1`;
+
+  const projFormulaHigh = `=AND($A${startRow}="Project", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} >= 0.67)`;
+  const projFormulaMid = `=AND($A${startRow}="Project", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} >= 0.34, $G${startRow} < 0.67)`;
+  const projFormulaLow = `=AND($A${startRow}="Project", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} < 0.34)`;
+
+  const taskFormulaHigh = `=AND($A${startRow}="Task", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} >= 0.67)`;
+  const taskFormulaMid = `=AND($A${startRow}="Task", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} >= 0.34, $G${startRow} < 0.67)`;
+  const taskFormulaLow = `=AND($A${startRow}="Task", $E${startRow} >= ${weekStartRef}, $D${startRow} < ${weekStartRef} + 7, $G${startRow} < 0.34)`;
+
+  const todayFormula = `=AND(TODAY() >= ${weekStartRef}, TODAY() <= ${weekStartRef} + 6)`;
+
+  const statusRange = sheet.getRange(startRow, 8, sheet.getMaxRows() - CONFIG.headerRows, 1);
+
+  const rules = [
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(projFormulaHigh).setBackground(CONFIG.colors.projectBarHigh).setFontColor("#ffffff").setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(projFormulaMid).setBackground(CONFIG.colors.projectBarMid).setFontColor("#000000").setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(projFormulaLow).setBackground(CONFIG.colors.projectBarLow).setFontColor("#000000").setRanges([range]).build(),
+
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(taskFormulaHigh).setBackground(CONFIG.colors.taskBarHigh).setFontColor("#ffffff").setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(taskFormulaMid).setBackground(CONFIG.colors.taskBarMid).setFontColor("#000000").setRanges([range]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(taskFormulaLow).setBackground(CONFIG.colors.taskBarLow).setFontColor("#000000").setRanges([range]).build(),
+
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(todayFormula).setBackground(CONFIG.colors.currentWeekHeader).setFontColor("#ffffff").setBold(true).setRanges([headerRange]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenFormulaSatisfied(todayFormula).setBackground(CONFIG.colors.currentWeek).setRanges([range]).build(),
+
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo("Done").setBackground(CONFIG.colors.taskBarHigh).setFontColor("#000000").setRanges([statusRange]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo("In Progress").setBackground("#fce8b2").setFontColor("#000000").setRanges([statusRange]).build(),
+    SpreadsheetApp.newConditionalFormatRule().whenTextEqualTo("Blocked").setBackground("#f4c7c3").setFontColor("#000000").setRanges([statusRange]).build()
+  ];
+
+  sheet.setConditionalFormatRules(rules);
+
+  const detailsSheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.detailsSheetName);
+  if (detailsSheet) {
+    const dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(true).build();
+    detailsSheet.getRange(2, 5, detailsSheet.getMaxRows() - 1, 1).setDataValidation(dateRule);
+
+    const percentRule = SpreadsheetApp.newDataValidation()
+      .requireNumberBetween(0, 1)
+      .setHelpText("0 to 1")
+      .build();
+    detailsSheet.getRange(2, 6, detailsSheet.getMaxRows() - 1, 1).setDataValidation(percentRule).setNumberFormat("0%");
+  }
+}
+
+/**
+ * ADD PROJECT TEMPLATE
+ */
+function addProjectTemplate(nameFromSidebar) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(CONFIG.sheetName);
+  if (!sheet) {
+    throw new Error(`Sheet "${CONFIG.sheetName}" not found.`);
+  }
+
+  const projectName = String(nameFromSidebar || "").trim();
+  if (!projectName) {
+    throw new Error("Project name is required.");
+  }
+
+  const startRow = sheet.getLastRow() + 1;
+  const numTasks = 3;
+  const totalRows = 1 + numTasks;
+  const projectId = makeStableId("P");
+
+  const today = new Date();
+  today.setHours(12, 0, 0, 0);
+
+  const twoWeeksLater = new Date(today);
+  twoWeeksLater.setDate(twoWeeksLater.getDate() + 14);
+
+  const rows = [];
+
+  rows.push([
+    "Project",
+    projectName,
+    "",
+    `=IF(MINIFS(D:D, $K:$K, $K${startRow}, $A:$A, "Task")=0, "", MINIFS(D:D, $K:$K, $K${startRow}, $A:$A, "Task"))`,
+    `=IF(MAXIFS(E:E, $K:$K, $K${startRow}, $A:$A, "Task")=0, "", MAXIFS(E:E, $K:$K, $K${startRow}, $A:$A, "Task"))`,
+    `=IFERROR(IF(OR(D${startRow}="", E${startRow}=""), 0, (E${startRow}-D${startRow}+1)/7), 0)`,
+    0,
+    "Not Started",
+    "High Level Goals",
+    projectId,
+    projectId
+  ]);
+
+  for (let i = 1; i <= numTasks; i++) {
+    const rowNumber = startRow + i;
+    rows.push([
+      "Task",
+      `Task ${i}`,
+      "",
+      new Date(today),
+      new Date(twoWeeksLater),
+      `=(E${rowNumber}-D${rowNumber}+1)/7`,
+      0,
+      "Not Started",
+      "",
+      makeStableId("T"),
+      projectId
+    ]);
+  }
+
+  const writeRange = sheet.getRange(startRow, 1, totalRows, 11);
+  writeRange.clearDataValidations();
+  writeRange.setValues(rows);
+
+  sheet.getRange(startRow, 1, 1, sheet.getMaxColumns())
+    .setBackground(CONFIG.colors.projectRow)
+    .setFontWeight("bold");
+
+  if (numTasks > 0) {
+    sheet.getRange(startRow + 1, 1, numTasks, sheet.getMaxColumns())
+      .setBackground(CONFIG.colors.taskRow)
+      .setFontWeight("normal");
+  }
+
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().build();
+  sheet.getRange(startRow, 4, totalRows, 2)
+    .setDataValidation(dateRule)
+    .setNumberFormat("M/d/yyyy");
+
+  const statusRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.statusOptions)
+    .setAllowInvalid(true)
+    .build();
+  sheet.getRange(startRow, 8, totalRows, 1).setDataValidation(statusRule);
+
+  const ownerRule = SpreadsheetApp.newDataValidation()
+    .requireValueInList(CONFIG.ownerOptions)
+    .setAllowInvalid(true)
+    .build();
+  sheet.getRange(startRow, 3, totalRows, 1).setDataValidation(ownerRule);
+
+  sheet.getRange(startRow, 6, totalRows, 1).setNumberFormat('0.0 "weeks"');
+  sheet.getRange(startRow, 7, totalRows, 1).setNumberFormat("0%");
+
+  sheet.getRange(startRow, 9, totalRows, 1)
+    .setBorder(null, null, null, true, null, null, CONFIG.colors.borderDivider, SpreadsheetApp.BorderStyle.SOLID_THICK);
+
+  const timelineStartCol = CONFIG.headers.length + 1;
+  const timelineCols = sheet.getMaxColumns() - timelineStartCol + 1;
+  if (timelineCols > 0) {
+    sheet.getRange(startRow, timelineStartCol, totalRows, timelineCols)
+      .setBorder(null, null, null, null, null, true, CONFIG.colors.separator, SpreadsheetApp.BorderStyle.SOLID);
+  }
+
+  try {
+    sheet.getRange(startRow + 1, 1, numTasks, 1).shiftRowGroupDepth(1);
+  } catch (err) {
+    // non-fatal
+  }
+
+  SpreadsheetApp.flush();
+  refreshTimeline();
+}
+
+/**
+ * ADD SUB-TASK ROW TO SELECTED PROJECT
+ */
+function addSubTask() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName(CONFIG.sheetName);
+  const range = sheet.getActiveRange();
+
+  if (!range || sheet.getName() !== CONFIG.sheetName) {
+    throw new Error("Please select a row in the Gantt Chart.");
+  }
+
+  const activeRowIndex = range.getRow();
+  if (activeRowIndex <= CONFIG.headerRows) {
+    throw new Error("Please select a row below the headers.");
+  }
+
+  const row = sheet.getRange(activeRowIndex, 1, 1, 11).getValues()[0];
+  const rowType = String(row[0]).trim().toLowerCase();
+  const projectId = rowType === "project" ? String(row[9]).trim() : String(row[10]).trim();
+
+  if (!projectId) throw new Error("Could not determine the selected project.");
+
+  let insertAfter = activeRowIndex;
+
+  if (rowType === "project") {
+    const info = getProjectBlockInfo_(projectId);
+    insertAfter = info.taskRows.length > 0 ? Math.max(...info.taskRows) : activeRowIndex;
+  }
+
+  sheet.insertRowAfter(insertAfter);
+  const newRowIndex = insertAfter + 1;
+
+  const taskRow = [[
+    "Task",
+    "New Sub-task",
+    "",
+    new Date(),
+    new Date(new Date().getTime() + (7 * 24 * 60 * 60 * 1000)),
+    `=(E${newRowIndex}-D${newRowIndex}+1)/7`,
+    0,
+    "Not Started",
+    "",
+    makeStableId("T"),
+    projectId
+  ]];
+
+  sheet.getRange(newRowIndex, 1, 1, 11).setValues(taskRow);
+  applyRowFormatting_(sheet, newRowIndex, 1);
+
+  try {
+    sheet.getRange(newRowIndex, 1, 1, 1).shiftRowGroupDepth(1);
+  } catch (err) {
+    // non-fatal
+  }
+
+  SpreadsheetApp.flush();
+  refreshTimeline();
+}
+
+/**
+ * BUILD ADVANCED PROJECT
+ */
+function buildAdvancedProject(data) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  if (!ganttSheet) {
+    throw new Error(`Sheet "${CONFIG.sheetName}" not found.`);
+  }
+
+  const startRow = ganttSheet.getLastRow() + 1;
+  const projectId = makeStableId("P");
+
+  const today = new Date();
+  today.setHours(12, 0, 0, 0);
+
+  const ganttData = [[
+    "Project",
+    data.name || "",
+    data.owner || "",
+    `=IFERROR(MINIFS(D:D, $K:$K, $K${startRow}, $A:$A, "Task"), "")`,
+    `=IFERROR(MAXIFS(E:E, $K:$K, $K${startRow}, $A:$A, "Task"), "")`,
+    `=IFERROR((E${startRow}-D${startRow}+1)/7, 0)`,
+    0,
+    data.status || "Not Started",
+    data.notes || "",
+    projectId,
+    projectId
+  ]];
+
+  const detailTasks = [];
+  let currentRow = startRow + 1;
+
+  (data.tasks || []).forEach(task => {
+    const taskId = makeStableId("T");
+
+    let startDate = parseDateAtNoon(task.start);
+    let endDate = parseDateAtNoon(task.end);
+
+    if (!startDate) startDate = new Date(today);
+    if (!endDate) {
+      endDate = new Date(startDate);
+      endDate.setDate(endDate.getDate() + 14);
+    }
+
+    if (endDate < startDate) {
+      endDate = new Date(startDate);
+      endDate.setDate(endDate.getDate() + 14);
+    }
+
+    const taskOwner = task.owner || data.owner || "";
+    const taskStatus = task.status || "Not Started";
+
+    ganttData.push([
+      "Task",
+      task.name || "Task",
+      taskOwner,
+      startDate,
+      endDate,
+      `=(E${currentRow}-D${currentRow}+1)/7`,
+      0,
+      taskStatus,
+      task.notes || "",
+      taskId,
+      projectId
+    ]);
+
+    detailTasks.push({
+      id: taskId,
+      name: task.name || "Task",
+      startDate,
+      endDate,
+      subtasks: (task.subtasks || []).map(sub => ({
+        name: sub.name || "",
+        owner: sub.owner || taskOwner,
+        dueDate: sub.due || "",
+        progress: Number(sub.progress) || 0,
+        notes: sub.notes || ""
+      }))
+    });
+
+    currentRow++;
+  });
+
+  if (ganttData.length <= 1) {
+    throw new Error("Please add at least one task.");
+  }
+
+  const writeRange = ganttSheet.getRange(startRow, 1, ganttData.length, 11);
+  writeRange.clearDataValidations();
+  writeRange.setValues(ganttData);
+
+  applyProjectRowFormatting_(ganttSheet, startRow);
+
+  if (ganttData.length > 1) {
+    applyRowFormatting_(ganttSheet, startRow + 1, ganttData.length - 1);
+    try {
+      ganttSheet.getRange(startRow + 1, 1, ganttData.length - 1, 1).shiftRowGroupDepth(1);
+    } catch (err) {
+      // non-fatal
+    }
+  }
+
+  appendDetailRowsForTasks_(detailTasks, data.name || "");
+
+  SpreadsheetApp.flush();
+  forceFullSync();
+  refreshTimeline();
+}
+
+/**
+ * INITIAL SETUP
+ */
+function setupSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ui = SpreadsheetApp.getUi();
+  const response = ui.alert("Reset Sheet?", 'Deletes "Gantt Chart" and "Task Details". Sure?', ui.ButtonSet.YES_NO);
+  if (response !== ui.Button.YES) return;
+
+  let sheet = ss.getSheetByName(CONFIG.sheetName);
+  if (sheet) ss.deleteSheet(sheet);
+  sheet = ss.insertSheet(CONFIG.sheetName);
+
+  const frozenCols = CONFIG.headers.length;
+  const headerRange = sheet.getRange(2, 1, 2, frozenCols);
+
+  for (let c = 1; c <= frozenCols; c++) {
+    sheet.getRange(2, c, 2, 1).merge();
+  }
+
+  sheet.getRange(2, 1, 1, frozenCols).setValues([CONFIG.headers]);
+  headerRange.setFontWeight("bold").setBackground("#dfe6ed").setVerticalAlignment("middle");
+
+  sheet.setFrozenColumns(frozenCols);
+  sheet.setFrozenRows(CONFIG.headerRows);
+  sheet.hideColumns(1);
+  sheet.hideColumns(10, 2);
+
+  sheet.setColumnWidth(2, 300);
+  sheet.setColumnWidth(4, 100);
+  sheet.setColumnWidth(5, 100);
+  sheet.setColumnWidth(9, 250);
+
+  sheet.getRange(1, 2).shiftColumnGroupDepth(1);
+  sheet.getRange(1, 3, 1, 7).shiftColumnGroupDepth(1);
+
+  const maxRows = sheet.getMaxRows();
+  const dateRule = SpreadsheetApp.newDataValidation().requireDate().setAllowInvalid(false).build();
+  sheet.getRange(4, 4, maxRows - 3, 2).setDataValidation(dateRule);
+
+  const statusRule = SpreadsheetApp.newDataValidation().requireValueInList(CONFIG.statusOptions).setAllowInvalid(true).build();
+  sheet.getRange(4, 8, maxRows - 3, 1).setDataValidation(statusRule);
+  sheet.getRange(4, 7, maxRows - 3, 1).setNumberFormat("0%");
+
+  let detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+  if (detailsSheet) ss.deleteSheet(detailsSheet);
+  detailsSheet = ss.insertSheet(CONFIG.detailsSheetName);
+
+  detailsSheet.getRange(1, 1, 1, CONFIG.detailsHeaders.length).setValues([CONFIG.detailsHeaders]);
+  detailsSheet.getRange(1, 1, 1, CONFIG.detailsHeaders.length).setFontWeight("bold").setBackground("#dfe6ed");
+  detailsSheet.setFrozenRows(1);
+
+  applyConditionalFormatting(sheet);
+  ui.alert("Setup Complete.");
+}
+
+function backfillTaskPathColumn() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ganttSheet = ss.getSheetByName(CONFIG.sheetName);
+  const detailsSheet = ss.getSheetByName(CONFIG.detailsSheetName);
+
+  if (!ganttSheet) throw new Error(`Sheet "${CONFIG.sheetName}" not found.`);
+  if (!detailsSheet) throw new Error(`Sheet "${CONFIG.detailsSheetName}" not found.`);
+
+  // Make sure Task Details has at least 7 columns
+  const currentMaxCols = detailsSheet.getMaxColumns();
+  if (currentMaxCols < 7) {
+    detailsSheet.insertColumnsAfter(currentMaxCols, 7 - currentMaxCols);
+  }
+
+  // If column B is not Task Path, insert a new helper column there
+  const headerB = String(detailsSheet.getRange(1, 2).getValue()).trim();
+  if (headerB !== "Task Path") {
+    detailsSheet.insertColumnAfter(1);
+  }
+
+  // Rebuild headers safely
+  detailsSheet.getRange(1, 1, 1, 7).setValues([[
+    "Parent Task ID",
+    "Task Path",
+    "Minor Item / Action",
+    "Owner",
+    "Due Date",
+    "% Complete",
+    "Notes"
+  ]]);
+  detailsSheet.getRange(1, 1, 1, 7)
+    .setFontWeight("bold")
+    .setBackground("#dfe6ed");
+
+  const detailLastRow = getRealLastRow(detailsSheet, 1);
+  if (detailLastRow <= 1) {
+    SpreadsheetApp.getUi().alert("No detail rows found.");
+    return;
+  }
+
+  const taskLookup = buildTaskLookupMap_();
+  const detailValues = detailsSheet.getRange(2, 1, detailLastRow - 1, 7).getValues();
+
+  const pathUpdates = [];
+  for (let i = 0; i < detailValues.length; i++) {
+    const parentTaskId = String(detailValues[i][0]).trim();
+    const taskInfo = taskLookup.get(parentTaskId);
+    pathUpdates.push([taskInfo ? taskInfo.taskPath : "Unknown Task"]);
+  }
+
+  detailsSheet.getRange(2, 2, pathUpdates.length, 1).setValues(pathUpdates);
+
+  // Reapply validation in case the sheet structure changed
+  const dateRule = SpreadsheetApp.newDataValidation()
+    .requireDate()
+    .setAllowInvalid(true)
+    .build();
+  detailsSheet.getRange(2, 5, Math.max(1, detailsSheet.getMaxRows() - 1), 1)
+    .setDataValidation(dateRule);
+
+  const percentRule = SpreadsheetApp.newDataValidation()
+    .requireNumberBetween(0, 1)
+    .setHelpText("0 to 1")
+    .build();
+  detailsSheet.getRange(2, 6, Math.max(1, detailsSheet.getMaxRows() - 1), 1)
+    .setDataValidation(percentRule)
+    .setNumberFormat("0%");
+
+  SpreadsheetApp.getUi().alert(`Task Path backfill complete for ${pathUpdates.length} detail rows.`);
+}
